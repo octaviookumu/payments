@@ -27,8 +27,9 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	// gives us a context when the process receives an interrupt, which is CTRL + C in a terminal
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	defer stop() // releases the signal handling when main returns
 
 	go func() {
 		logger.Info("wallet service listening", "addr", srv.Addr)
