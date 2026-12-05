@@ -6,8 +6,10 @@ services:
       - .env
     ports:
       - "5432:5432"
+    # :ro makes it read only inside the container
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres:/docker-entrypoint-initdb.d:ro
     # healthcheck runs pg_isready every 5s so docker knows when postgres is actually ready
     # to accept connections, not just when the container has started. Those are two different moments
     healthcheck:
