@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -10,19 +11,35 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/octaviookumu/payments/internal/platform/config"
+	"github.com/octaviookumu/payments/internal/platform/httpx"
+	"github.com/octaviookumu/payments/internal/platform/logging"
 	"github.com/octaviookumu/payments/internal/platform/postgres"
 )
 
+// version is stamped at build time: go build -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
-	dsn := os.Getenv("WALLET_DATABASE_URL")
-	if dsn == "" {
-		// Local development default: the wallet database in Docker Compose.
-		dsn = "postgres://payments:payments@localhost:5432/wallet?sslmode=disable"
+	cfg, err := loadConfig(config.New(os.LookupEnv))
+	if err != nil {
+		// There's no logger yet: its settings are part of the configuration.
+		fmt.Fprintln(os.Stderr, "wallet:", err)
+		os.Exit(2)
 	}
+	logger := logging.New(os.Stdout, logging.Options{
+		Service: "wallet",
+		Version: version,
+		Level:   cfg.LogLevel,
+		Format:  cfg.LogFormat,
+	})
 
-	pool, err := postgres.NewPool(context.Background(), dsn)
+	// Code that logs through the slog package functions gets our logger too.
+	slog.SetDefault(logger)
+	logger.Info("starting", "env", cfg.Env, "log_level", cfg.LogLevel.String())
+
+	pool, err := postgres.NewPool(context.Background(), cfg.DatabaseURL, int32(cfg.DBMaxConns))
+
 	if err != nil {
 		logger.Error("connect to postgres", "err", err)
 		os.Exit(1)
@@ -31,9 +48,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		logger.Info("health check", "remote", r.RemoteAddr)
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status": "ok"}` + "\n"))
+		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
 	// answers the question: can this instance serve traffic now?
@@ -41,28 +56,25 @@ func main() {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 
-		w.Header().Set("Content-Type", "application/json")
-
-		// if the ping fails we answer with a 503. That difference matters a lot in production.
-		// When the database is briefly unreachable, a failing rateness check takes this instance
-		// out of the load balancer, but leaves it running.
-		// If we failed the liveness check instead, kubernetes would restart every live replica at once
-		// which makes an outage worse, not better
-
 		if err := pool.Ping(ctx); err != nil {
-			logger.Warn("not ready: database unreachable", "err", err)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"status":"unavailable"}` + "\n"))
+			logger.WarnContext(ctx, "not ready: database unreachable", "err", err)
+			httpx.WriteJSON(w, r, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 			return
 		}
-
-		w.Write([]byte(`{"status":"ready"}` + "\n"))
+		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ready"})
 	})
 
+	mux.HandleFunc("/", httpx.NotFound)
+
 	srv := &http.Server{
-		Addr:              ":8081",
-		Handler:           mux,
+		Addr: cfg.HTTPAddr,
+		Handler: httpx.Chain(mux,
+			httpx.RequestID,
+			httpx.AccessLog(logger),
+			httpx.Recover(logger),
+		),
 		ReadHeaderTimeout: 5 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 
 	// gives us a context when the process receives an interrupt, which is CTRL + C in a terminal
@@ -81,7 +93,7 @@ func main() {
 	<-ctx.Done()
 	logger.Info("shutting down gracefully")
 
-	shutDownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutDownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutDownTimeout)
 	defer cancel()
 
 	if err := srv.Shutdown(shutDownCtx); err != nil {
