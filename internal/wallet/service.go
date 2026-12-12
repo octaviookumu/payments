@@ -2,9 +2,11 @@ package wallet
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/octaviookumu/payments/internal/platform/apperr"
@@ -143,4 +145,77 @@ func (s *Service) Deposit(ctx context.Context, walletID uuid.UUID, amount Money)
 			{AccountID: w.ID, Direction: Credit, Amount: amount.Amount, Currency: amount.Currency},
 		},
 	})
+}
+
+// Page sizes for listing entries
+const (
+	DefaultPageSize = 20
+	MaxPageSize     = 100
+)
+
+// EntryPage is one page of a wallet's entries, newest first.
+// NextCursor fetches the page after it, and is empty on the last page.
+type EntryPage struct {
+	Entries    []Entry
+	NextCursor string
+}
+
+// GetEntries returns a page of a wallet's entries. An empty cursor starts at the newest entry.
+// A cursor that doesn't decode is the client's mistake (a 422 not a 500)
+func (s *Service) GetEntries(ctx context.Context, walletID uuid.UUID, cursor string, limit int) (EntryPage, error) {
+	var v apperr.ValidationError
+
+	if limit < 1 || limit > MaxPageSize {
+		v.Add("limit", fmt.Sprintf("must be between 1 and %d", MaxPageSize))
+	}
+
+	before, err := decodeCursor(cursor)
+	if err != nil {
+		v.Add("cursor", "invalid cursor")
+	}
+
+	if err := v.Err(); err != nil {
+		return EntryPage{}, err
+	}
+
+	if _, err := s.GetWallet(ctx, walletID); err != nil {
+		return EntryPage{}, err
+	}
+
+	// Fetch one entry more than the page holds. If it comes back, there's another page
+	// and we know without counting anything.
+	entries, err := s.store.GetEntries(ctx, walletID, before, int32(limit+1))
+	if err != nil {
+		return EntryPage{}, err
+	}
+
+	page := EntryPage{Entries: entries}
+
+	// If the extra row came back, we cut it off.
+	// The cursor is the ID of the last entry we return, not the extra one
+	if len(entries) > limit {
+		page.Entries = entries[:limit]
+		page.NextCursor = encodeCursor(entries[limit-1].ID)
+	}
+	return page, nil
+}
+
+// A cursor is the ID of the last entry on the previous page, encoded so it's
+// opaque: clients pass it back but never build one, so we can change what's
+// inside without breaking them.
+func encodeCursor(id int64) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(id, 10)))
+}
+
+func decodeCursor(cursor string) (int64, error) {
+	if cursor == "" {
+		return 0, nil // the first page
+	}
+
+	b, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return 0, err
+	}
+
+	return strconv.ParseInt(string(b), 10, 64)
 }
