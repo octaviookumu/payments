@@ -1,5 +1,4 @@
 .env
 scratch.sql
 .vscode
-.sqlfluff
 bin/
