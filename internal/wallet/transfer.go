@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -26,8 +27,14 @@ func (s *Store) Transfer(ctx context.Context, from, to uuid.UUID, amount int64, 
 	q := s.q.WithTx(tx)
 
 	// Lock both accounts until we commit. Another transfer that touches either one waits right here,
-	// so the balance below stays true.
-	for _, id := range []uuid.UUID{from, to} {
+	// so the balance below stays true. Every transfer locks the lower ID first, so two transfers can
+	// never each hold the lock the other one is waiting for: no dead locks.
+	first, second := from, to
+	if bytes.Compare(from[:], to[:]) > 0 {
+		first, second = to, from
+	}
+
+	for _, id := range []uuid.UUID{first, second} {
 		if _, err := q.LockAccount(ctx, id); err != nil {
 			return Transaction{}, fmt.Errorf("lock account %s: %w", id, err)
 		}
