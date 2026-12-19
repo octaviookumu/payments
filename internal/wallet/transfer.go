@@ -25,6 +25,14 @@ func (s *Store) Transfer(ctx context.Context, from, to uuid.UUID, amount int64, 
 	// Use queries within the transaction.
 	q := s.q.WithTx(tx)
 
+	// Lock both accounts until we commit. Another transfer that touches either one waits right here,
+	// so the balance below stays true.
+	for _, id := range []uuid.UUID{from, to} {
+		if _, err := q.LockAccount(ctx, id); err != nil {
+			return Transaction{}, fmt.Errorf("lock account %s: %w", id, err)
+		}
+	}
+
 	// Get the sender's balance.
 	b, err := q.GetAccountBalance(ctx, from)
 	if err != nil {

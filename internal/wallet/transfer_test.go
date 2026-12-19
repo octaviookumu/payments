@@ -2,6 +2,7 @@ package wallet_test
 
 import (
 	"errors"
+	"math/rand/v2"
 	"sync"
 	"testing"
 
@@ -74,23 +75,64 @@ func tally(t *testing.T, errs []error) (ok, refused int) {
 	return ok, refused
 }
 
-func TestTransferCannotOverdraw(t *testing.T){
+func TestTransferCannotOverdraw(t *testing.T) {
 	t.Parallel()
 	s := newStore(t)
 	svc := wallet.NewService(s)
 	alice, bob := newWallet(t, svc, 1000), newWallet(t, svc, 0)
 
 	// Ten transfers of $5 out of a $10 wallet all at once: two can succeed.
-	errs := concurrently(10, func () error {
+	errs := concurrently(10, func() error {
 		_, err := s.Transfer(t.Context(), alice, bob, usd(500).Amount, usd(500).Currency)
 		return err
 	})
 
-	if ok, _ := tally(t, errs);ok != 2{
+	if ok, _ := tally(t, errs); ok != 2 {
 		t.Errorf("%d transfers succeeded, want 2", ok)
 	}
 
-	if got := getAccountBalance(t, s, alice); got != 0{
+	if got := getAccountBalance(t, s, alice); got != 0 {
 		t.Errorf("alice's balance = %d, want 0", got)
+	}
+}
+
+func TestConcurrentTransfersConserveMoney(t *testing.T) {
+	t.Parallel()
+	s := newStore(t)
+	svc := wallet.NewService(s)
+
+	// Four wallets with $100 each
+	const start = 10_000
+	wallets := make([]uuid.UUID, 4)
+	for i := range wallets {
+		wallets[i] = newWallet(t, svc, start)
+	}
+
+	// 200 transfers of upto $50, between two random wallets, all at once
+	errs := concurrently(200, func() error {
+		i, j := rand.IntN(4), rand.IntN(3)
+		if j >= i {
+			j++ // any wallet but i
+		}
+		amount := usd(rand.Int64N(5000) + 1)
+		_, err := svc.TransferMoney(t.Context(), wallets[i].String(), wallets[j].String(), amount)
+		return err
+	})
+
+	ok, refused := tally(t, errs)
+	t.Logf("%d transfers went through, %d refused for insufficient funds", ok, refused)
+
+	// Money moved around, but none was created or lost, and no wallet went negative.
+	var total int64
+	for _, w := range wallets{
+		b := getAccountBalance(t, s, w)
+		if b < 0{
+			t.Errorf("wallet %s has a negative balance: %d", w, b)
+		}
+		total += b
+	}
+
+	if total != 4*start{
+		t.Errorf("total = %d, want %d", total, 4*start)
 	}
 }
